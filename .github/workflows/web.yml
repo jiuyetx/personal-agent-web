@@ -1,0 +1,85 @@
+name: Web CI and Cloudflare
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  WRANGLER_SEND_METRICS: 'false'
+
+jobs:
+  ci:
+    name: Web checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check tracked files
+        run: python3 .github/ci/privacy.py
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts --no-audit
+      - run: npm audit --omit=dev --audit-level=high
+      - run: npm test
+      - name: Build and run browser tests
+        run: npm run test:e2e
+        env:
+          PLAYWRIGHT_CHANNEL: chrome
+      - name: Validate Worker bundle
+        run: python3 .github/ci/edge.py verify
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  deploy:
+    name: Publish to Cloudflare
+    needs: ci
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.PAUSE_DEPLOY != 'true'
+    environment: production
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts --no-audit
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-dist
+          path: dist
+      - name: Reject superseded builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+      - name: Publish tested assets
+        run: python3 .github/ci/edge.py deploy
+        env:
+          WORKER_NAME: ${{ secrets.WORKER_NAME }}
+          WEBCHAT_HOST: ${{ secrets.WEBCHAT_HOST }}
+          WEBCHAT_ZONE: ${{ secrets.WEBCHAT_ZONE }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      - name: Check live assets and anonymous access
+        run: python3 .github/ci/smoke.py
+        env:
+          WEBCHAT_HOST: ${{ secrets.WEBCHAT_HOST }}
