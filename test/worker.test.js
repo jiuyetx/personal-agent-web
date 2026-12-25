@@ -14,8 +14,15 @@ test('static assets never receive query data, cookies or OAuth state', async () 
   const result = await worker.fetch(new Request(origin + '/chat?code=synthetic', {
     headers: { Cookie: 'private=synthetic' },
   }), { ...env, ASSETS })
-  assert.equal(result.headers.get('cache-control'), 'no-cache')
+  assert.equal(result.headers.get('cache-control'), 'no-cache, no-transform')
+  assert.match(result.headers.get('content-security-policy'), /script-src 'self';/)
   assert.equal(result.headers.get('referrer-policy'), 'no-referrer')
+})
+
+test('hashed assets stay immutable and cannot be transformed by intermediaries', async () => {
+  const ASSETS = { async fetch() { return new Response('bundle') } }
+  const result = await worker.fetch(new Request(origin + '/assets/index-test.js'), { ...env, ASSETS })
+  assert.equal(result.headers.get('cache-control'), 'public, max-age=31536000, immutable, no-transform')
 })
 
 test('edge rejects unexpected hosts, paths and oversized bodies', async () => {

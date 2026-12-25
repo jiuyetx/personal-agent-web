@@ -31,7 +31,10 @@ export default {
     headers.set('X-Content-Type-Options','nosniff')
     headers.set('X-Frame-Options','DENY')
     headers.set('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https:; connect-src 'self'; form-action 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'")
-    headers.set('Cache-Control', path.startsWith('/assets/') ? 'public, max-age=31536000, immutable' : 'no-cache')
+    // Keep the audited HTML and bundles intact, including on CDNs that inject analytics.
+    headers.set('Cache-Control', path.startsWith('/assets/')
+      ? 'public, max-age=31536000, immutable, no-transform'
+      : 'no-cache, no-transform')
     return new Response(res.body, {status:res.status, headers})
   }
 }
