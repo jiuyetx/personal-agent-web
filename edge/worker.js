@@ -1,7 +1,7 @@
 // The route runs on the proxied tunnel hostname. Same-host fetch goes to its
 // origin. Never forward OAuth codes, cookies or prompts to the assets binding.
 const pages = new Set(['/', '/chat', '/chat/', '/trace', '/trace/'])
-const api = /^\/(?:auth\/(?:github(?:\/callback)?|logout)|v1\/(?:chat|session|traces|conversations(?:\/[0-9a-f]{32})?))$/
+const api = /^\/(?:auth\/(?:github(?:\/callback)?|logout)|v1\/(?:chat|session|traces|grants|(?:conversations|tasks)(?:\/[0-9a-f]{32})?))$/
 const staticFiles = /^\/(?:lake\.svg|mark\.svg|assets\/[\w.-]+\.(?:js|css|svg|woff2))$/
 
 function reject(status) {
@@ -15,6 +15,8 @@ export default {
     const path = url.pathname
     if (api.test(path)) {
       if (!['GET','POST','DELETE'].includes(request.method)) return reject(405)
+      if ((path === '/v1/grants' && request.method !== 'POST') ||
+          (path === '/v1/tasks' && request.method === 'DELETE')) return reject(405)
       if (Number(request.headers.get('content-length')) > 32768) return reject(413)
       try {
         // Preserve Set-Cookie and the streaming body, including disconnects.
