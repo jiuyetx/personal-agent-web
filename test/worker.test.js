@@ -46,3 +46,30 @@ test('chat preserves streaming response and bypasses caches', async t => {
   })
   assert.equal(await worker.fetch(new Request(origin + '/v1/chat', { method: 'POST' }), env), response)
 })
+
+test('task management only forwards supported routes, preserving the session binding', async t => {
+  const id = 'a'.repeat(32)
+  const forwarded = []
+  t.mock.method(globalThis, 'fetch', async (req, opts) => {
+    assert.equal(req.headers.get('X-Webchat-Session'), 'page')
+    assert.equal(opts.cache, 'no-store')
+    forwarded.push(req.method + ' ' + new URL(req.url).pathname)
+    return new Response(null, { status: 204 })
+  })
+  const send = async (method, path) => worker.fetch(new Request(origin + path,
+    { method, headers: { 'X-Webchat-Session': 'page' } }), env)
+  for (const [path, methods] of [['/v1/grants',['POST']], ['/v1/tasks',['GET','POST']], ['/v1/tasks/'+id,['GET','POST','DELETE']],
+      ['/v1/traces/owners',['GET']], ['/v1/conversations/search',['GET']], ['/v1/conversations/'+id,['GET','DELETE']],
+      ['/v1/memories',['GET','POST']], ['/v1/memories/'+id,['DELETE']]]) {
+    for (const method of methods) {
+      assert.equal((await send(method, path)).status, 204)
+      assert.equal(forwarded.at(-1), method + ' ' + path)
+    }
+  }
+  assert.equal((await send('DELETE','/v1/tasks')).status, 405)
+  assert.equal((await send('GET','/v1/grants')).status, 405)
+  for (const path of ['/v1/grants/other', '/v1/tasks/other', '/v1/tasks/'+id+'/approve']) {
+    assert.equal((await send('POST',path)).status, 404)
+  }
+  assert.equal(forwarded.length, 13)
+})

@@ -4,6 +4,10 @@ import {
   Copy, LogOut, RefreshCw, Search, X, Network, ChartNoAxesGantt,
 } from 'lucide-react'
 import { request } from './api'
+import {
+  decisionEffect, decisionLabel, eventFailed, eventLabel, hasCompensation,
+  hasRetry, isTask, outcome, taskAction, taskStatus, timeline,
+} from './traceActivity'
 import './Trace.css'
 import TraceMap, { Usage } from './TraceMap'
 import { callTokens, count, elapsed, stages, usageFor, usageLabel } from './traceUsage'
@@ -14,17 +18,13 @@ const formatTime = new Intl.DateTimeFormat('zh-CN', {
   minute: '2-digit', second: '2-digit', hourCycle: 'h23', timeZone: 'UTC',
 })
 
-function outcome(status) {
-  if (!status) return 'pending'
-  return status >= 400 ? 'failed' : 'ok'
-}
-
-function Status({ status }) {
-  const state = outcome(status)
-  const Icon = { pending: Clock3, failed: CircleAlert, ok: CircleCheck }[state]
+function Status({ row }) {
+  const state = outcome(row)
+  const Icon = { pending: Clock3, failed: CircleAlert, ok: CircleCheck, approval: Clock3, closed: X }[state]
+  const result = row.task_status ? taskStatus(row) : (state === 'ok' ? '成功' : '失败')
   return <span className={'tr-status tr-' + state}>
     <Icon size={14} aria-hidden />
-    {status ? (state === 'ok' ? '成功 ' : '失败 ') + status : '未完成'}
+    {row.status ? result + ' · HTTP ' + row.status : '未完成'}
   </span>
 }
 
@@ -64,7 +64,10 @@ function Metrics({ rows }) {
   const completed = rows.filter(row => row.status)
   const times = completed.map(row => row.duration_us).sort((a, b) => a - b)
   const percentile = p => times.length ? elapsed(times[Math.ceil(times.length * p / 100) - 1]) : '—'
-  const success = completed.filter(row => outcome(row.status) === 'ok').length
+  const success = completed.filter(row => outcome(row) === 'ok').length
+  const failures = completed.filter(row => outcome(row) === 'failed').length
+  const counted = success + failures
+  const excluded = completed.length - counted
   const usage = usageFor(rows)
   const { calls } = usage
   const fast = calls.filter(call => call.tier === 'fast').length
@@ -74,9 +77,10 @@ function Metrics({ rows }) {
     return totals.length ? count(totals.reduce((a,b) => a + b)) : '—'
   }
   return <section className="tr-metrics" aria-label="当前列表统计">
-    <div><span>成功率 · 已完成 {times.length} 条</span>
-      <strong>{times.length ? (100 * success / times.length).toFixed(1) + '%' : '—'}</strong>
-      <small>成功 {success} · 未完成 {rows.length - times.length}</small></div>
+    <div><span>成功率 · 已完成 {counted} 条</span>
+      <strong>{counted ? (100 * success / counted).toFixed(1) + '%' : '—'}</strong>
+      <small>成功 {success} · 失败 {failures} · 未完成 {rows.length - times.length}</small>
+      {excluded > 0 && <small className="tr-excluded">待审批或已关闭 {excluded} 条，未计入成功率</small>}</div>
     <div><span>端到端耗时 · P95</span><strong>{percentile(95)}</strong>
       <small>P50 {percentile(50)} · P99 {percentile(99)}</small></div>
     <div><span>模型调用 · 回退 {calls.filter(call => call.fallback).length} 次</span>
@@ -112,24 +116,66 @@ function ModelCalls({ calls }) {
   </section>
 }
 
-function Detail({ trace }) {
+function ActivityLog({ trace }) {
+  const decisions = trace.policy_decisions ?? []
+  const events = trace.task_events ?? []
+  return <>
+    {decisions.length > 0 && <section className="tr-calls" aria-label="策略决策">
+      <h2>策略决策</h2>
+      {decisions.map((d,i) => <div className="tr-call" key={i}>
+        <div className="tr-pair">
+          <b>{decisionLabel(d)}</b>
+          <span className={{allow:'tr-ok',deny:'tr-failed',require_approval:'tr-pending'}[d.effect]}>{decisionEffect(d)}</span>
+        </div>
+        +{elapsed(d.offset_us)} · 耗时 {elapsed(d.duration_us)}
+      </div>)}
+    </section>}
+    {events.length > 0 && <section className="tr-calls" aria-label="任务执行记录">
+      <h2>任务执行记录</h2>
+      <ol className="tr-events">
+        {events.map((e,i) => <li key={i} className={eventFailed(e) ? 'tr-failed' : ''}>
+          <b>{eventLabel(e)}</b>
+          <div>
+            {e.at && <time dateTime={e.at}>{formatTime.format(new Date(e.at))} UTC</time>}
+            {e.duration_us != null && <span>耗时 {elapsed(e.duration_us)}</span>}
+          </div>
+        </li>)}
+      </ol>
+    </section>}
+  </>
+}
+
+function ownerLabel(owners, id) {
+  if (!id) return ''
+  const hit = owners.find(o => o.id === id)
+  return hit?.login ? '@' + hit.login : '#' + id
+}
+
+function Detail({ trace, owners }) {
   const { trace_id: id, start, duration_us: total, status } = trace
   const [view, setView] = useState('map')
   const usage = usageFor([trace])
-  const spans = trace.spans ?? []
+  const spans = timeline(trace)
   const failed = spans.find(span => !span.ok)
   return <article className="tr-detail" aria-label="链路详情">
     <div className="tr-pair">
       <time dateTime={start}>{formatTime.format(new Date(start))} UTC</time>
-      <Status status={status} />
+      <Status row={trace} />
     </div>
     <TraceID key={id} id={id} />
     <div className="tr-summary">
       <div><span>总耗时</span><strong>{status ? elapsed(total) : '—'}</strong></div>
       <div><span>已记录阶段</span><strong>{spans.length}</strong></div>
-      {failed && <div className="tr-failed"><span>失败阶段</span><strong>{stages[failed.stage] ?? failed.stage}</strong></div>}
+      {trace.owner ? <div><span>用户</span><strong>{ownerLabel(owners, trace.owner)}</strong></div> : null}
+      {failed && <div className="tr-failed"><span>失败阶段</span><strong>{failed.label ?? stages[failed.stage] ?? failed.stage}</strong></div>}
     </div>
-    <Usage usage={usage}/>
+    {isTask(trace) && <section className="tr-task" aria-label="任务操作">
+      <b>{taskAction(trace)}</b>
+      {trace.task_status && <span>{taskStatus(trace)}</span>}
+      {hasRetry(trace) && <span>发生重试</span>}
+      {hasCompensation(trace) && <span>发生补偿</span>}
+    </section>}
+    {(!isTask(trace) || trace.model_calls?.length > 0) && <Usage usage={usage}/>}
     {!status && <p className="tr-note">暂时只有开始记录。请求仍在处理，或已中断。请稍后刷新。</p>}
     <div className="tm-switch" role="group" aria-label="链路视图">
       <button type="button" aria-pressed={view === 'map'} onClick={() => setView('map')}><Network size={15}/>架构图</button>
@@ -148,7 +194,7 @@ function Detail({ trace }) {
           const width = span.duration_us / Math.max(1, total) * 100
           return <div key={index} className={'tr-grid tr-stage' + (span.ok ? '' : ' tr-failed')}>
             <div>
-              <b>{stages[span.stage] ?? span.stage}{span.ok ? '' : ' · 失败'}</b>
+              <b>{span.label ?? stages[span.stage] ?? span.stage}{span.ok ? '' : ' · 失败'}</b>
               <code>{span.stage}</code>
             </div>
             <svg aria-hidden width="100%" height="14">
@@ -160,8 +206,9 @@ function Detail({ trace }) {
           </div>
         })}
       </div>}
+    <ActivityLog trace={trace} />
     <ModelCalls calls={trace.model_calls} />
-    <p className="tr-note">仅展示阶段、计时、路由、用量与执行结果。旧记录可能缺少模型明细，费用以实际账单为准。</p>
+    <p className="tr-note">仅展示脱敏后的阶段、决策与执行记录。旧记录可能缺少明细，费用以实际账单为准。</p>
   </article>
 }
 
@@ -174,11 +221,21 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
   const [input, setInput] = useState(query)
   const [selected, setSelected] = useState(query)
   const [filter, setFilter] = useState('')
+  const [ownerFilter, setOwnerFilter] = useState('')
+  const [owners, setOwners] = useState([])
   const [rows, setRows] = useState([])
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(true)
   const [reload, setReload] = useState(0)
   const detail = useRef(null)
+  useEffect(() => {
+    const control = new AbortController()
+    request('/v1/traces/owners', session, { signal: control.signal })
+      .then(r => r.ok ? r.json() : [])
+      .then(data => { if (Array.isArray(data) && !control.signal.aborted) setOwners(data) })
+      .catch(() => {})
+    return () => control.abort()
+  }, [session])
   useEffect(() => {
     if (query && !validID.test(query)) {
       setBusy(false)
@@ -190,7 +247,8 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
       setBusy(true)
       setError('')
       try {
-        const response = await request('/v1/traces' + (query ? '?id=' + query : ''), session, {
+        const suffix = (query ? '?id=' + query : '') + (ownerFilter ? (query ? '&' : '?') + 'owner=' + ownerFilter : '')
+        const response = await request('/v1/traces' + suffix, session, {
           referrerPolicy: 'no-referrer', signal: control.signal,
         })
         const data = (await response.json()) ?? []
@@ -207,7 +265,7 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
     }
     refresh()
     return () => control.abort()
-  }, [query, reload, session, onUnauthorized])
+  }, [query, ownerFilter, reload, session, onUnauthorized])
 
   function search(id) {
     setSelected(id)
@@ -236,7 +294,11 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
   const list = rows.filter(row => {
     if (filter === 'fallback') return row.model_calls?.some(call => call.fallback)
     if (filter === 'budget') return row.model_calls?.some(call => call.failure === 'budget')
-    return !filter || outcome(row.status) === filter
+    if (filter === 'task') return isTask(row)
+    if (filter === 'denied') return row.policy_decisions?.some(d => d.effect === 'deny')
+    if (filter === 'retry') return hasRetry(row)
+    if (filter === 'compensation') return hasCompensation(row)
+    return !filter || outcome(row) === filter
   })
   const current = list.find(row => row.trace_id === selected) ?? list[0]
   const empty = error || (busy ? '正在读取链路…' : query ? '近 7 天没有这条记录。' : '暂无符合条件的链路。')
@@ -271,8 +333,22 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
                 <option value="ok">成功</option>
                 <option value="failed">失败</option>
                 <option value="pending">未完成</option>
+                <option value="task">任务与授权</option>
+                <option value="approval">待审批</option>
+                <option value="closed">已关闭</option>
+                <option value="denied">策略拒绝</option>
+                <option value="retry">任务重试</option>
+                <option value="compensation">任务补偿</option>
                 <option value="fallback">发生回退</option>
                 <option value="budget">预算拦截</option>
+              </select>}
+            {!query && owners.length > 0 &&
+              <select aria-label="按用户筛选" value={ownerFilter}
+                onChange={e => { setOwnerFilter(e.target.value); setSelected(''); setRows([]) }}>
+                <option value="">全部用户</option>
+                {owners.map(o => <option key={o.id} value={o.id}>
+                  {o.login ? '@' + o.login : '#' + o.id}（{o.traces}）
+                </option>)}
               </select>}
             <span>近 7 天 · {query ? '' : '最近 '}{list.length} 条</span>
           </div>
@@ -281,21 +357,23 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
               const usage = usageFor([row])
               return <button type="button" key={row.trace_id} aria-current={row === current}
                 onClick={() => choose(row.trace_id)} title={row.trace_id}>
-                <span className="tr-pair"><Status status={row.status} />
+                <span className="tr-pair"><Status row={row} />
                   <b>{row.status ? elapsed(row.duration_us) : '—'}</b>
                 </span>
                 <span className="tr-pair">
                   <code>{row.trace_id.slice(0, 8)}…{row.trace_id.slice(-4)}</code>
                   <time dateTime={row.start}>{formatTime.format(new Date(row.start)).slice(5)} UTC</time>
                 </span>
-                <span className="tr-list-usage">{usage.total == null ? 'Token 未记录' :
-                  (usage.estimated ? '≈ ' : '') + count(usage.total) + ' Token'}</span>
+                <span className="tr-list-usage">{isTask(row) ?
+                  [taskAction(row),hasRetry(row) && '重试记录',hasCompensation(row) && '补偿记录'].filter(Boolean).join(' · ') :
+                  usage.total == null ? 'Token 未记录' : (usage.estimated ? '≈ ' : '') + count(usage.total) + ' Token'}</span>
+                {row.owner ? <span className="tr-owner">{ownerLabel(owners, row.owner)}</span> : null}
               </button>
             })}
           </div>
         </section>
         <div className="tr-panel" ref={detail}>
-          {current ? <Detail trace={current} /> :
+          {current ? <Detail trace={current} owners={owners} /> :
             <p className="tr-empty" role="status">{empty}</p>}
         </div>
       </div>
